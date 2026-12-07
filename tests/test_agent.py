@@ -44,6 +44,32 @@ def test_result_is_found_even_if_not_the_last_line() -> None:
     assert result.cost_usd == 0.04
 
 
+def test_metrics_add_up_across_stretches_of_one_session() -> None:
+    """Waiting for a background task splits a session into several `result` events."""
+
+    def stretch(duration, turns, cost, output, cumulative_output):
+        return {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": duration,
+            "num_turns": turns,
+            "total_cost_usd": cost,  # cumulative
+            "usage": {"input_tokens": 1, "output_tokens": output},  # this stretch only
+            "modelUsage": {"m": {"inputTokens": 9, "outputTokens": cumulative_output}},
+        }
+
+    transcript = _transcript(
+        INIT,
+        stretch(150_000, 13, 0.10, 3400, 3400),
+        {"type": "system", "subtype": "task_notification"},
+        stretch(4_000, 2, 0.12, 190, 3590),
+    )
+    result = parse_result(0, transcript, "", "", 600)
+    assert (result.duration_ms, result.num_turns, result.cost_usd) == (154_000, 15, 0.12)
+    assert (result.output_tokens, result.input_tokens) == (3590, 9)
+
+
 def test_timeout_is_a_limit_not_an_error() -> None:
     result = parse_result(124, _transcript(INIT), "", "partial diff", 1200)
     assert (result.status, result.failure) == ("limit", "time limit (20 min)")

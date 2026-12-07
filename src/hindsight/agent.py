@@ -246,6 +246,43 @@ def _json_lines(text: str) -> list[dict]:
     return events
 
 
+_MODEL_USAGE_KEYS = {
+    "input_tokens": "inputTokens",
+    "output_tokens": "outputTokens",
+    "cache_read_tokens": "cacheReadInputTokens",
+    "cache_write_tokens": "cacheCreationInputTokens",
+}
+_USAGE_KEYS = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cache_read_tokens": "cache_read_input_tokens",
+    "cache_write_tokens": "cache_creation_input_tokens",
+}
+
+
+def _read_metrics(result: AgentResult, finals: list[dict]) -> None:
+    """Fill tokens, cost, duration and turns from every `result` event of a session.
+
+    A session emits one `result` per stretch of work: when the agent waits for a background
+    task (e.g. a long test run), the task's notification starts another stretch. Cost and
+    `modelUsage` are cumulative, so the last event has the totals (`modelUsage` also counts
+    subagents); `usage`, `duration_ms` and `num_turns` cover one stretch, so they are summed.
+    """
+    last = finals[-1]
+    result.cost_usd = last.get("total_cost_usd")
+    model_usage = last.get("modelUsage") or {}
+    for field_name, key in _MODEL_USAGE_KEYS.items():
+        if model_usage:
+            value = sum(int(m.get(key) or 0) for m in model_usage.values())
+        else:
+            value = sum(
+                int((f.get("usage") or {}).get(_USAGE_KEYS[field_name]) or 0) for f in finals
+            )
+        setattr(result, field_name, value)
+    result.duration_ms = sum(int(f.get("duration_ms") or 0) for f in finals)
+    result.num_turns = sum(int(f.get("num_turns") or 0) for f in finals)
+
+
 def parse_result(exit_code: int | None, transcript: str, stderr: str, diff: str, timeout_s: float):
     events = _json_lines(transcript)
     init = next((e for e in events if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -259,14 +296,7 @@ def parse_result(exit_code: int | None, transcript: str, stderr: str, diff: str,
         model=init.get("model"),
     )
     if final is not None:
-        usage = final.get("usage") or {}
-        result.input_tokens = usage.get("input_tokens")
-        result.output_tokens = usage.get("output_tokens")
-        result.cache_read_tokens = usage.get("cache_read_input_tokens")
-        result.cache_write_tokens = usage.get("cache_creation_input_tokens")
-        result.cost_usd = final.get("total_cost_usd")
-        result.duration_ms = final.get("duration_ms")
-        result.num_turns = final.get("num_turns")
+        _read_metrics(result, [e for e in events if e.get("type") == "result"])
 
     if exit_code == 124 or exit_code == 137:
         result.status, result.failure = "limit", f"time limit ({timeout_s / 60:.0f} min)"
