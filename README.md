@@ -48,7 +48,11 @@ fail-to-pass test are kept. Use `--no-build` or `--no-classify` to stop earlier.
 Mining is resumable: candidates that already reached the final stage are skipped (`--force`
 redoes them). Accepted tasks get a statement from the first usable source in a cascade: the
 GitHub issue or PR referenced in the commit, the commit message, or a model that only sees the
-tests (`tasks.llm_command`). Then a human curates every statement:
+tests (`tasks.llm_command`). When a source fails (GitHub rate limit, a rejected token, a broken
+`llm_command`), `mine` says why and how many tasks are still without a statement. Fix it and
+rerun only that step with `hindsight mine --statements-only`: no new candidates, no Docker
+builds (add `--refresh-statements` to rewrite the statements no human has edited). Then a
+human curates every statement:
 
 ```bash
 hindsight review --config examples/evals.sqlglot.yaml

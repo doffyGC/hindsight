@@ -416,3 +416,85 @@ def test_mine_keeps_finished_tasks_when_interrupted(
     with Store.open(tmp_path / "work" / "hindsight.sqlite") as store:
         f2p = next(r for r in store.funnel() if r.stage == Stage.FAIL_TO_PASS)
     assert f2p.passed == 1  # the first task survived the interruption
+
+
+def _llm_config(repo: Path, tmp_path: Path, llm_command: str = "x") -> Path:
+    cfg = _f2p_config(repo, tmp_path)
+    cfg.write_text(cfg.read_text() + f"  llm_command: {llm_command}\n")
+    return cfg
+
+
+def _with_llm(monkeypatch, llm) -> None:
+    import functools
+
+    from hindsight import cli
+    from hindsight.mining.statements import StatementWriter
+
+    monkeypatch.setattr(cli, "StatementWriter", functools.partial(StatementWriter, run_command=llm))
+
+
+def test_statements_only_writes_missing_statements_without_mining(
+    repo: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from hindsight import cli
+    from hindsight.mining.environment import DockerBuilder
+    from hindsight.store import Store
+
+    from .test_statements import FakeLlm
+
+    monkeypatch.setattr(cli, "DockerBuilder", lambda timeout_s: DockerBuilder(runner=_f2p_docker()))
+    commit(repo, {"pkg/core.py": "x = 2\n", "tests/test_core.py": "def t(): 2\n"}, "fix")
+    first = runner.invoke(app, ["mine", "-c", str(_f2p_config(repo, tmp_path)), "--no-dry-run"])
+    assert "Tasks pending review without a statement: 1" in first.output
+
+    def no_docker(timeout_s):
+        raise AssertionError("--statements-only must not use Docker")
+
+    monkeypatch.setattr(cli, "DockerBuilder", no_docker)
+    commit(repo, {"pkg/core.py": "x = 3\n", "tests/test_core.py": "def t(): 3\n"}, "new")
+    llm = FakeLlm(output="x must be two.")
+    _with_llm(monkeypatch, llm)
+    args = ["mine", "-c", str(_llm_config(repo, tmp_path)), "--statements-only"]
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 0, result.output
+    assert "Statements written: 1" in result.output
+    assert "without a statement" not in result.output
+    assert len(llm.prompts) == 1
+    with Store.open(tmp_path / "work" / "hindsight.sqlite") as store:
+        assert store.count_tasks() == 1  # the new commit was not mined
+        task = store.accepted_tasks()[0]
+    assert (task.statement, task.statement_source) == ("x must be two.", "llm_from_tests")
+
+
+def test_statements_only_reports_why_statements_are_missing(
+    repo: Path, tmp_path: Path, monkeypatch
+) -> None:
+    from hindsight import cli
+    from hindsight.mining.environment import DockerBuilder
+
+    from .test_statements import FakeLlm
+
+    monkeypatch.setattr(cli, "DockerBuilder", lambda timeout_s: DockerBuilder(runner=_f2p_docker()))
+    commit(repo, {"pkg/core.py": "x = 2\n", "tests/test_core.py": "def t(): 2\n"}, "fix")
+    mined = runner.invoke(app, ["mine", "-c", str(_f2p_config(repo, tmp_path)), "--no-dry-run"])
+    assert mined.exit_code == 0, mined.output
+    monkeypatch.delenv("HINDSIGHT_TEST_TOKEN", raising=False)
+    _with_llm(monkeypatch, FakeLlm(output="Invalid API key", code=1))
+    cfg = _llm_config(repo, tmp_path, "docker run --rm -i -e HINDSIGHT_TEST_TOKEN img claude -p")
+
+    result = runner.invoke(app, ["mine", "-c", str(cfg), "--statements-only"])
+
+    assert result.exit_code == 0, result.output
+    assert "passes HINDSIGHT_TEST_TOKEN, which is unset or empty" in result.output
+    assert "1x llm_command failed (exit 1): Invalid API key" in result.output
+    assert "Statements written: 0" in result.output
+    assert "Tasks pending review without a statement: 1" in result.output
+
+
+def test_statements_only_without_mining_fails(repo: Path, tmp_path: Path) -> None:
+    result = runner.invoke(
+        app, ["mine", "-c", str(_f2p_config(repo, tmp_path)), "--statements-only"]
+    )
+    assert result.exit_code == 1

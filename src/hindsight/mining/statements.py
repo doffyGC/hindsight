@@ -21,7 +21,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,6 +57,8 @@ Test changes:
 {test_diff}
 """
 
+LLM_MAX_INITIAL_FAILURES = 3
+
 HttpGet = Callable[[str, dict[str, str]], tuple[int, str]]
 CommandRunner = Callable[[Sequence[str], str, float], tuple[int, str]]
 
@@ -80,12 +82,17 @@ def urllib_get(url: str, headers: dict[str, str]) -> tuple[int, str]:
 
 
 def shell_runner(command: Sequence[str], stdin: str, timeout: float) -> tuple[int, str]:
+    """Run `command` with `stdin`. On success the text is stdout; on failure, the error output."""
     try:
         proc = subprocess.run(
             list(command), input=stdin, capture_output=True, text=True, timeout=timeout
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return 1, ""
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout:.0f}s"
+    except FileNotFoundError:
+        return 127, f"command not found: {command[0]}"
+    if proc.returncode != 0:
+        return proc.returncode, (proc.stderr or proc.stdout).strip()
     return proc.returncode, proc.stdout
 
 
@@ -133,6 +140,16 @@ class StatementWriter:
         self._http_get = http_get
         self._run = run_command
         self._llm_timeout = llm_timeout_s
+        self._llm_failures = 0
+        self._llm_worked = False
+        # Why a source gave nothing, when that is a problem to fix (rate limit, bad token,
+        # broken llm_command) rather than a task that simply has no issue or long message.
+        self.problems: list[str] = []
+
+    @property
+    def llm_disabled(self) -> bool:
+        """The model is no longer called after it failed on every one of the first tries."""
+        return not self._llm_worked and self._llm_failures >= LLM_MAX_INITIAL_FAILURES
 
     def write(
         self, subject: str, message: str, f2p_tests: Sequence[str], test_diff: str
@@ -158,6 +175,8 @@ class StatementWriter:
         url = f"https://api.github.com/repos/{self._github_repo}/issues/{number}"
         status, body = self._http_get(url, headers)
         if status != 200:
+            if status != 404:  # 404: the number is not an issue or PR of this repository
+                self.problems.append(_github_problem(status))
             return None
         data = json.loads(body)
         title = (data.get("title") or "").strip()
@@ -187,12 +206,48 @@ class StatementWriter:
         return text if len(text) >= self._min_commit_chars else None
 
     def _from_llm(self, f2p_tests: Sequence[str], test_diff: str) -> str | None:
-        if not self._llm_command:
+        if not self._llm_command or self.llm_disabled:
             return None
         prompt = LLM_PROMPT.format(f2p="\n".join(f2p_tests), test_diff=test_diff)
         code, output = self._run(["bash", "-c", self._llm_command], prompt, self._llm_timeout)
         text = output.strip()
-        return text if code == 0 and text else None
+        if code == 0 and text:
+            self._llm_worked = True
+            return text
+        self._llm_failures += 1
+        if code != 0:
+            detail = text.splitlines()[-1][:200] if text else "no error output"
+            self.problems.append(f"llm_command failed (exit {code}): {detail}")
+        else:
+            self.problems.append("llm_command exited 0 but printed nothing")
+        if self.llm_disabled:
+            self.problems.append(
+                f"llm_command failed on its first {LLM_MAX_INITIAL_FAILURES} tasks; "
+                "stopped calling it for the rest"
+            )
+        return None
+
+
+def _github_problem(status: int) -> str:
+    if status == 0:
+        return "GitHub API unreachable (network error or timeout)"
+    if status == 401:
+        return "GitHub API rejected GITHUB_TOKEN (HTTP 401)"
+    if status in (403, 429):
+        return (
+            f"GitHub API refused the request (HTTP {status}, rate limit?); "
+            "set GITHUB_TOKEN, e.g. export GITHUB_TOKEN=$(gh auth token)"
+        )
+    return f"GitHub API returned HTTP {status}"
+
+
+def unset_env_in_command(command: str, environ: Mapping[str, str]) -> list[str]:
+    """Variables a `docker run -e NAME` command passes through but are unset or empty here.
+
+    Docker passes an empty value silently, so a missing token only shows up as a failed call.
+    """
+    names = re.findall(r"(?:^|\s)(?:-e|--env)[\s=]([A-Za-z_][A-Za-z0-9_]*)(?=\s|$)", command)
+    return [name for name in dict.fromkeys(names) if not environ.get(name)]
 
 
 def _code_like(name: str, context: str) -> bool:

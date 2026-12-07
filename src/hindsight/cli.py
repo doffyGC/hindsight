@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import typer
@@ -13,7 +16,12 @@ from hindsight.mining.candidates import Candidate, list_candidates
 from hindsight.mining.classify import GoldTestError, GoldTestRunner, remove_orphan_containers
 from hindsight.mining.environment import BuildError, DockerBuilder, DockerUnavailable
 from hindsight.mining.snapshot import SnapshotError, build_snapshot, export_tree
-from hindsight.mining.statements import StatementWriter, github_repo_from_remote
+from hindsight.mining.statements import (
+    LLM,
+    StatementWriter,
+    github_repo_from_remote,
+    unset_env_in_command,
+)
 from hindsight.review import open_in_editor, reviewer_name, run_review
 from hindsight.store import Outcome, Stage, Store, Task
 
@@ -164,13 +172,20 @@ def _test_diff(cfg: Config, candidate: Candidate) -> str:
     return result.stdout
 
 
+@dataclass
+class StatementSummary:
+    written: int = 0
+    ai_discarded: int = 0
+    problems: list[str] = field(default_factory=list)
+
+
 def _write_statements(
     cfg: Config, store: Store, candidates: list[Candidate], refresh: bool = False
-) -> tuple[int, int]:
+) -> StatementSummary:
     """Give accepted tasks a statement from the cascade (RF-07).
 
     By default only tasks without one; with `refresh`, every task still pending review whose
-    statement was not written by a human. Returns (written, discarded as AI-assisted).
+    statement was not written by a human.
     """
     by_sha = {c.sha: c for c in candidates}
     pending = [
@@ -179,8 +194,18 @@ def _write_statements(
         if t.commit_sha in by_sha
         and (not t.statement or (refresh and t.statement_source != "human"))
     ]
+    summary = StatementSummary()
     if not pending:
-        return 0, 0
+        return summary
+    llm_command = cfg.tasks.llm_command if LLM in cfg.tasks.statement_sources else None
+    if llm_command:
+        for name in unset_env_in_command(llm_command, os.environ):
+            typer.secho(
+                f"Warning: llm_command passes {name}, which is unset or empty here; "
+                "the model calls will probably fail.",
+                fg="yellow",
+                err=True,
+            )
     writer = StatementWriter(
         sources=cfg.tasks.statement_sources,
         ai_patterns=cfg.tasks.ai_patterns,
@@ -188,23 +213,41 @@ def _write_statements(
         min_commit_chars=cfg.tasks.min_commit_message_chars,
         llm_command=cfg.tasks.llm_command,
     )
-    written = ai_discarded = 0
-    for task in pending:
-        candidate = by_sha[task.commit_sha]
-        statement = writer.write(
-            candidate.subject, candidate.message, task.f2p_tests, _test_diff(cfg, candidate)
+    with typer.progressbar(pending, label="Writing statements") as progress:
+        for task in progress:
+            candidate = by_sha[task.commit_sha]
+            statement = writer.write(
+                candidate.subject, candidate.message, task.f2p_tests, _test_diff(cfg, candidate)
+            )
+            if statement is None:
+                continue
+            if statement.ai_disclosed and not cfg.tasks.include_ai_assisted:
+                reason = "AI-assisted commit (disclosed in the issue or PR)"
+                store.log(task.commit_sha, Stage.AI_FILTER, Outcome.DISCARDED, reason)
+                store.commit()
+                summary.ai_discarded += 1
+                continue
+            store.set_statement(task.commit_sha, statement.text, statement.source)
+            store.commit()
+            summary.written += 1
+    summary.problems = writer.problems
+    return summary
+
+
+def _print_statements(store: Store, summary: StatementSummary) -> None:
+    typer.echo(f"Statements written: {summary.written}")
+    if summary.ai_discarded:
+        typer.echo(f"Discarded as AI-assisted after reading the issue/PR: {summary.ai_discarded}")
+    if summary.problems:
+        typer.secho("Problems while writing statements:", fg="yellow", err=True)
+        for problem, count in Counter(summary.problems).most_common():
+            typer.secho(f"  {count}x {problem}", fg="yellow", err=True)
+    missing = [t for t in store.accepted_tasks(curation_status="pending") if not t.statement]
+    if missing:
+        typer.echo(
+            f"Tasks pending review without a statement: {len(missing)} "
+            "(fix the sources, then run 'hindsight mine --statements-only')"
         )
-        if statement is None:
-            continue
-        if statement.ai_disclosed and not cfg.tasks.include_ai_assisted:
-            reason = "AI-assisted commit (disclosed in the issue or PR)"
-            store.log(task.commit_sha, Stage.AI_FILTER, Outcome.DISCARDED, reason)
-            ai_discarded += 1
-            continue
-        store.set_statement(task.commit_sha, statement.text, statement.source)
-        store.commit()
-        written += 1
-    return written, ai_discarded
 
 
 def _final_stage(build: bool, classify: bool) -> Stage:
@@ -240,6 +283,11 @@ def mine(
     refresh_statements: bool = typer.Option(
         False, help="Rewrite statements of tasks pending review (human edits are kept)."
     ),
+    statements_only: bool = typer.Option(
+        False,
+        help="Only write statements for tasks already mined: no new candidates, no Docker. "
+        "Combine with --refresh-statements to rewrite the ones not edited by a human.",
+    ),
 ) -> None:
     """Mine the git history into fail-to-pass tasks (RF-01 to RF-08, RF-24 to RF-27)."""
     cfg = _load(config)
@@ -250,6 +298,14 @@ def mine(
         ai_patterns=cfg.tasks.ai_patterns,
     )
     kept = [c for c in candidates if not c.ai_assisted or cfg.tasks.include_ai_assisted]
+
+    if statements_only:
+        if not cfg.store_path.exists():
+            typer.secho("No mining results yet; run 'hindsight mine --no-dry-run' first.", fg="red")
+            raise typer.Exit(code=1)
+        with Store.open(cfg.store_path) as store:
+            _print_statements(store, _write_statements(cfg, store, candidates, refresh_statements))
+        return
 
     if dry_run:
         typer.echo(f"Candidates touching tests and source: {len(candidates)}")
@@ -313,11 +369,7 @@ def mine(
                 store.commit()  # a crash or power loss keeps every finished task
 
         if tests is not None:
-            written, ai_discarded = _write_statements(cfg, store, candidates, refresh_statements)
-            if written:
-                typer.echo(f"Statements written: {written}")
-            if ai_discarded:
-                typer.echo(f"Discarded as AI-assisted after reading the issue/PR: {ai_discarded}")
+            _print_statements(store, _write_statements(cfg, store, candidates, refresh_statements))
 
         _print_funnel(store)
         typer.echo(f"\nTasks stored: {store.count_tasks()} (in {cfg.store_path})")

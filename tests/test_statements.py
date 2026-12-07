@@ -10,6 +10,8 @@ from hindsight.mining.statements import (
     github_repo_from_remote,
     leakage_hints,
     referenced_number,
+    shell_runner,
+    unset_env_in_command,
 )
 
 
@@ -90,6 +92,72 @@ def test_short_commit_message_falls_back_to_llm_with_tests_only() -> None:
 def test_no_usable_source_returns_none() -> None:
     writer = StatementWriter(github_repo=None, run_command=FakeLlm(code=1), llm_command="x")
     assert writer.write("fix", "fix", [], "") is None
+
+
+def test_missing_issue_is_not_a_problem() -> None:
+    writer = StatementWriter(github_repo="o/r", http_get=FakeHttp(404))
+    writer.write("fix: crash (#42)", LONG_MESSAGE, [], "")
+    assert writer.problems == []
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [(403, "GITHUB_TOKEN"), (401, "401"), (0, "unreachable")]
+)
+def test_github_errors_are_reported(status: int, expected: str) -> None:
+    writer = StatementWriter(github_repo="o/r", http_get=FakeHttp(status))
+    assert writer.write("fix: crash (#42)", LONG_MESSAGE, [], "").source == "commit"
+    assert len(writer.problems) == 1 and expected in writer.problems[0]
+
+
+def test_llm_failure_is_reported_with_its_error() -> None:
+    llm = FakeLlm(output="Invalid API key · Please run /login", code=1)
+    writer = StatementWriter(github_repo=None, llm_command="x", run_command=llm)
+    assert writer.write("fix", "fix", [], "") is None
+    assert writer.problems == ["llm_command failed (exit 1): Invalid API key · Please run /login"]
+
+
+def test_llm_empty_output_is_reported() -> None:
+    writer = StatementWriter(github_repo=None, llm_command="x", run_command=FakeLlm(output=" "))
+    assert writer.write("fix", "fix", [], "") is None
+    assert writer.problems == ["llm_command exited 0 but printed nothing"]
+
+
+def test_llm_is_no_longer_called_after_failing_from_the_start() -> None:
+    llm = FakeLlm(output="boom", code=1)
+    writer = StatementWriter(github_repo=None, llm_command="x", run_command=llm)
+    for _ in range(5):
+        writer.write("fix", "fix", [], "")
+    assert len(llm.prompts) == 3
+    assert writer.llm_disabled
+    assert "stopped calling it" in writer.problems[-1]
+
+
+def test_llm_keeps_being_called_once_it_worked() -> None:
+    llm = FakeLlm()
+    writer = StatementWriter(github_repo=None, llm_command="x", run_command=llm)
+    writer.write("fix", "fix", [], "")
+    llm.code = 1
+    for _ in range(5):
+        writer.write("fix", "fix", [], "")
+    assert len(llm.prompts) == 6
+    assert not writer.llm_disabled
+
+
+def test_shell_runner_returns_error_output_on_failure() -> None:
+    assert shell_runner(["bash", "-c", "echo out; echo bad >&2; exit 3"], "", 10) == (3, "bad")
+    assert shell_runner(["bash", "-c", "cat"], "hello", 10) == (0, "hello")
+
+
+def test_shell_runner_reports_timeout_and_missing_command() -> None:
+    assert shell_runner(["bash", "-c", "sleep 5"], "", 0.2) == (124, "timed out after 0s")
+    code, text = shell_runner(["hindsight-no-such-command"], "", 10)
+    assert code == 127 and "hindsight-no-such-command" in text
+
+
+def test_unset_env_in_command_finds_empty_passthrough_variables() -> None:
+    command = "docker run --rm -i -e TOKEN -e SET -e EMPTY --env=OTHER -e FIXED=1 img claude -p"
+    environ = {"SET": "x", "EMPTY": ""}
+    assert unset_env_in_command(command, environ) == ["TOKEN", "EMPTY", "OTHER"]
 
 
 def test_sources_order_is_respected() -> None:
