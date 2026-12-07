@@ -426,10 +426,80 @@ def run(
     run_experiment(_load(config), dry_run=dry_run, max_runs=max_runs)
 
 
+REPORT_OUTPUT_OPTION = typer.Option(
+    None,
+    "--output",
+    "-o",
+    help="HTML file to write; the JSON goes next to it "
+    "(default: <workdir>/reports/<experiment>.html).",
+)
+
+
 @app.command()
-def report(config: Path = CONFIG_OPTION) -> None:
+def report(
+    config: Path = CONFIG_OPTION,
+    experiment: str | None = typer.Option(
+        None, "--experiment", "-e", help="Experiment name (default: experiment.name)."
+    ),
+    output: Path | None = REPORT_OUTPUT_OPTION,
+    resamples: int = typer.Option(
+        10_000, "--resamples", min=100, help="Bootstrap resamples (B in the report)."
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Print the aggregated results as JSON instead of a summary."
+    ),
+) -> None:
     """Build the statistical HTML report from the SQLite store (RF-20 to RF-23)."""
-    _not_implemented("report")
+    from hindsight.report import ReportError, analyze, to_json, write_report
+
+    cfg = _load(config)
+    name = experiment or (cfg.experiment.name if cfg.experiment else None)
+    if not name:
+        typer.secho("Name the experiment with --experiment.", fg="red", err=True)
+        raise typer.Exit(code=1)
+    if not cfg.store_path.exists():
+        typer.secho("No store yet; run 'hindsight mine' and 'hindsight run' first.", err=True)
+        raise typer.Exit(code=1)
+    with Store.open(cfg.store_path) as store:
+        try:
+            analysis = analyze(store, name, resamples)
+        except ReportError as exc:
+            typer.secho(str(exc), fg="red", err=True)
+            raise typer.Exit(code=1) from exc
+    files = write_report(analysis, output or cfg.workdir / "reports" / f"{name}.html")
+    if json_output:
+        typer.echo(to_json(analysis), nl=False)
+        return
+    _print_report_summary(analysis)
+    typer.echo(f"\nReport: {files.html}\nJSON:   {files.json}")
+
+
+def _print_report_summary(analysis: dict) -> None:
+    method, done = analysis["method"], analysis["completeness"]
+    typer.echo(
+        f"Experiment {analysis['experiment']}: {method['tasks']} tasks, "
+        f"k = {method['repetitions']}, {done['valid']} of {done['planned']} planned runs"
+    )
+    for c in analysis["configurations"]:
+        rate = c["pass_rate"]
+        ci = f" [{rate['low']:.0%}, {rate['high']:.0%}]" if rate["low"] is not None else ""
+        value = f"{rate['estimate']:.0%}{ci}" if rate["estimate"] is not None else "-"
+        typer.echo(f"  {c['id']:<20} pass rate {value}")
+    colors = {"better": "green", "worse": "red", "inconclusive": "yellow"}
+    for c in analysis["comparisons"]:
+        d = c["delta"]
+        if d["estimate"] is None:
+            continue
+        ci = (
+            f" (95% CI {d['low'] * 100:+.0f} to {d['high'] * 100:+.0f} pp)"
+            if d["low"] is not None
+            else ""
+        )
+        typer.echo(f"  {c['configuration']} vs {c['reference']}: ", nl=False)
+        typer.secho(c["verdict"], fg=colors[c["verdict"]], nl=False)
+        typer.echo(f", {d['estimate'] * 100:+.0f} pp{ci}")
+    for warning in analysis["warnings"]:
+        typer.secho(f"  ! {warning}", fg="yellow")
 
 
 if __name__ == "__main__":

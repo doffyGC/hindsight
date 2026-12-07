@@ -17,7 +17,7 @@ def test_help_lists_all_commands() -> None:
 
 
 def test_unimplemented_commands_exit_2(tmp_path: Path) -> None:
-    for command in ("plan", "report"):
+    for command in ("plan",):
         assert runner.invoke(app, [command]).exit_code == 2
 
 

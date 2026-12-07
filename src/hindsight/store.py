@@ -320,6 +320,27 @@ class Store:
             (name, json.dumps(spec, sort_keys=True), hindsight_version, now, now),
         )
 
+    def experiment(self, name: str) -> ExperimentRecord | None:
+        row = self._db.execute(
+            "SELECT spec, hindsight_version, created_at, updated_at FROM experiments "
+            "WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row is None:
+            return None
+        return ExperimentRecord(name, json.loads(row[0]), row[1], row[2], row[3])
+
+    def experiment_names(self) -> list[str]:
+        return [r[0] for r in self._db.execute("SELECT name FROM experiments ORDER BY name")]
+
+    def configurations(self, experiment: str) -> list[ConfigurationRecord]:
+        rows = self._db.execute(
+            "SELECT id, hash, claude_code_version, model, spec FROM configurations "
+            "WHERE experiment = ? ORDER BY id",
+            (experiment,),
+        ).fetchall()
+        return [ConfigurationRecord(r[0], r[1], r[2], r[3], json.loads(r[4])) for r in rows]
+
     def configuration_hash(self, experiment: str, configuration_id: str) -> str | None:
         row = self._db.execute(
             "SELECT hash FROM configurations WHERE experiment = ? AND id = ?",
@@ -382,6 +403,24 @@ class Store:
             (experiment,),
         ).fetchone()
         return float(cost), int(count)
+
+
+@dataclass(frozen=True)
+class ExperimentRecord:
+    name: str
+    spec: dict
+    hindsight_version: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ConfigurationRecord:
+    id: str
+    hash: str
+    claude_code_version: str
+    model: str | None
+    spec: dict
 
 
 @dataclass

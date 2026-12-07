@@ -22,7 +22,7 @@ Early development. The V1.0 requirements are defined and a manual end-to-end spi
 | `review` | Human curation of task statements | Done: approve, edit, discard, leakage hints |
 | `plan` | Cost estimate and minimum detectable effect | Planned |
 | `run` | Run configurations in sandboxes | Done: interleaved, resumable, budget caps, evaluation |
-| `report` | Statistical HTML report | Planned |
+| `report` | Statistical HTML report | Done: paired difference with bootstrap CI, pass^k, cost per solved task, task matrix, JSON |
 
 ## Quick start
 
@@ -102,6 +102,29 @@ Failures fall into three groups:
   If the estimate already exceeds the cap, the run refuses to start.
 
 Changing a configuration after it has run is refused; give the experiment a new name.
+
+## Reading the results
+
+```bash
+hindsight report -c evals.yaml          # writes <workdir>/reports/<experiment>.html and .json
+hindsight report -c evals.yaml --json   # the same aggregated results on stdout
+```
+
+The report is recomputed from SQLite alone, never by rerunning the agent, and the same store
+always gives byte-identical files. It shows:
+
+- **The comparison.** For each configuration against `experiment.reference`: the mean over
+  tasks of the per-task difference in pass rate, with a 95% interval from a hierarchical
+  bootstrap (tasks, then runs within each task; 10,000 resamples seeded by
+  `experiment.seed`). It says *better* or *worse* only when the whole interval is on one side
+  of zero; otherwise *inconclusive*.
+- **Per configuration:** pass rate, pass^k (the chance that k fresh runs all pass, unbiased
+  estimator), cost per run, and cost and agent time per solved task, each with its interval.
+- **Per task:** a task × configuration matrix (hover for the failures), with tasks that every
+  configuration always or never solves flagged as ceiling or floor.
+- The mining funnel, and everything needed to reproduce the numbers: T, k, B, seed, Claude
+  Code versions, models, configuration hashes. Partial experiments and other caveats are
+  listed as warnings at the top.
 
 ## Development
 
