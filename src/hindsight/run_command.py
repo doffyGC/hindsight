@@ -188,6 +188,30 @@ def _print_summary(cfg: Config, store: Store) -> None:
         )
 
 
+def _planned_mde(cfg: Config, store: Store, task_count: int) -> dict | None:
+    """The MDE planned for this experiment (RE-08): computed from the pilot the first time
+    one is available, then kept as more runs come in, unless the design (T, k) changes."""
+    from hindsight.plan_command import mde_record, task_priors
+
+    assert cfg.experiment is not None
+    experiment = cfg.experiment
+    previous = store.experiment(experiment.name)
+    recorded = previous.spec.get("planned_mde") if previous else None
+    if (
+        recorded
+        and recorded.get("source") == "pilot"
+        and recorded.get("tasks") == task_count
+        and recorded.get("repetitions") == experiment.repetitions
+    ):
+        return recorded
+    pilot = [r for r in store.runs(experiment.pilot or experiment.name) if r.status != "infra"]
+    if not pilot:
+        return None  # the first invocation is the pilot itself
+    return mde_record(
+        task_priors(pilot), len(pilot), task_count, experiment.repetitions, experiment.seed
+    )
+
+
 def run_experiment(cfg: Config, dry_run: bool, max_runs: int | None) -> None:
     _validate(cfg)
     assert cfg.experiment is not None
@@ -261,6 +285,7 @@ def run_experiment(cfg: Config, dry_run: bool, max_runs: int | None) -> None:
         needed = {run.task_sha for run in todo}
         images = _build_images(cfg, builder, [t for t in tasks if t.commit_sha in needed])
         config_dirs, hashes = _prepare_configurations(cfg, store, base)
+        planned_mde = _planned_mde(cfg, store, len(tasks))
         store.save_experiment(
             experiment.name,
             {
@@ -275,6 +300,8 @@ def run_experiment(cfg: Config, dry_run: bool, max_runs: int | None) -> None:
                     "per_run_timeout_min": experiment.budget.per_run_timeout_min,
                 },
                 "target_mde": experiment.target_mde,
+                "planned_mde": planned_mde,
+                "pilot": experiment.pilot,
                 "auth_mode": cfg.auth_mode,
             },
             __version__,

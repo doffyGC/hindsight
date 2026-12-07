@@ -79,7 +79,8 @@ class ExperimentConfig:
     tasks: tuple[str, ...] = ()  # commit sha prefixes; empty means every approved task
     parallelism: int = 1  # runs (agent + evaluation) at the same time (RF-29)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
-    target_mde: float | None = None
+    target_mde: float | None = None  # a difference in pass rate, as a fraction (0.2 = 20 pp)
+    pilot: str | None = None  # experiment whose runs feed `plan`; default: this one
 
 
 @dataclass(frozen=True)
@@ -212,8 +213,16 @@ def _experiment(raw: Any) -> ExperimentConfig | None:
             max_runs=_optional_number(budget_raw, "max_runs", int),
             per_run_timeout_min=_optional_number(budget_raw, "per_run_timeout_min", float) or 20,
         ),
-        target_mde=_optional_number(raw, "target_mde", float),
+        target_mde=_target_mde(raw),
+        pilot=str(raw["pilot"]) if raw.get("pilot") else None,
     )
+
+
+def _target_mde(raw: dict[str, Any]) -> float | None:
+    value = _optional_number(raw, "target_mde", float)
+    if value is not None and value > 1:
+        raise ConfigError("experiment.target_mde is a fraction of the pass rate (0.2 = 20 pp)")
+    return value
 
 
 def _path(base: Path, value: Any, key: str) -> Path | None:

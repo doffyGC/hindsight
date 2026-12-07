@@ -20,7 +20,7 @@ Early development. The V1.0 requirements are defined and a manual end-to-end spi
 | --- | --- | --- |
 | `mine` | History → fail-to-pass tasks | Done: candidates, AI filter, snapshots, images, F2P/P2P |
 | `review` | Human curation of task statements | Done: approve, edit, discard, leakage hints |
-| `plan` | Cost estimate and minimum detectable effect | Planned |
+| `plan` | Cost estimate and minimum detectable effect | Done: cost and time from a pilot, MDE by simulation, tasks needed, ceiling/floor flags |
 | `run` | Run configurations in sandboxes | Done: interleaved, resumable, budget caps, evaluation |
 | `report` | Statistical HTML report | Done: paired difference with bootstrap CI, pass^k, cost per solved task, task matrix, JSON |
 
@@ -72,6 +72,22 @@ hindsight run -c evals.yaml                            # dry run: plan, progress
 hindsight run -c evals.yaml --no-dry-run --max-runs 4  # a pilot
 hindsight run -c evals.yaml --no-dry-run               # the rest; run again to resume
 ```
+
+Before spending, run a cheap pilot and ask what the full experiment can detect:
+
+```bash
+hindsight run -c evals.yaml --no-dry-run --max-runs 20   # pilot
+hindsight plan -c evals.yaml
+```
+
+`plan` estimates cost and time from the pilot's runs, and the **minimum detectable effect**
+(MDE): the smallest difference in pass rate that the planned tasks and repetitions would call
+*better* in 80% of simulated experiments. Task difficulty comes from the pilot (or a uniform
+prior, flagged, without one). With `experiment.target_mde` (e.g. `0.2` for 20 pp) it also
+says how many tasks each number of repetitions needs. Tasks that every configuration solved,
+or none did, in the pilot are flagged: they cannot tell configurations apart. `run` records
+the MDE planned from the pilot with the experiment, and the report shows it next to the
+result. To use a pilot from another experiment, set `experiment.pilot` to its name.
 
 Every configuration runs on every approved task `repetitions` times. The order is
 interleaved and seeded: each round visits the tasks in random order, and a task's

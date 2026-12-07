@@ -16,11 +16,6 @@ def test_help_lists_all_commands() -> None:
         assert command in result.output
 
 
-def test_unimplemented_commands_exit_2(tmp_path: Path) -> None:
-    for command in ("plan",):
-        assert runner.invoke(app, [command]).exit_code == 2
-
-
 def test_mine_dry_run_reports_funnel(repo: Path, tmp_path: Path) -> None:
     commit(repo, {"pkg/core.py": "x = 2\n", "tests/test_core.py": "def t(): 2\n"}, "fix")
     commit(repo, {"pkg/core.py": "x = 3\n", "tests/test_core.py": "def t(): 3\n"}, "fix [CODEX]")

@@ -33,11 +33,6 @@ app = typer.Typer(
 CONFIG_OPTION = typer.Option(Path("evals.yaml"), "--config", "-c", help="Path to evals.yaml.")
 
 
-def _not_implemented(command: str) -> None:
-    typer.secho(f"'{command}' is not implemented yet (see the V1.0 spec).", fg="yellow", err=True)
-    raise typer.Exit(code=2)
-
-
 def _load(config: Path) -> Config:
     try:
         return load_config(config)
@@ -405,9 +400,17 @@ def review(config: Path = CONFIG_OPTION) -> None:
 
 
 @app.command()
-def plan(config: Path = CONFIG_OPTION) -> None:
+def plan(
+    config: Path = CONFIG_OPTION,
+    simulations: int = typer.Option(
+        1000, "--simulations", min=100, help="Simulated experiments per power estimate."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print the plan as JSON."),
+) -> None:
     """Estimate cost and minimum detectable effect before spending (RF-12 to RF-14, RF-28)."""
-    _not_implemented("plan")
+    from hindsight.plan_command import plan_experiment
+
+    plan_experiment(_load(config), simulations, json_output)
 
 
 @app.command()

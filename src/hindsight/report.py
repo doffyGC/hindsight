@@ -161,6 +161,7 @@ def analyze(store: Store, name: str, resamples: int = DEFAULT_RESAMPLES) -> dict
     valid_runs = len(runs) - infra_pending
     images = sorted({r.image_digest for r in runs if r.image_digest})
     target_mde = spec.get("target_mde")
+    planned_mde = spec.get("planned_mde")
 
     warnings = []
     if planned and valid_runs < planned:
@@ -185,10 +186,22 @@ def analyze(store: Store, name: str, resamples: int = DEFAULT_RESAMPLES) -> dict
             f"No experiment.reference was declared; comparing against {reference!r}, the "
             "first configuration."
         )
-    if target_mde is None:
+    if planned_mde and planned_mde.get("mde") is None:
         warnings.append(
-            "No minimum detectable effect was planned (experiment.target_mde). An "
-            "inconclusive result may only mean the experiment is too small to see the effect."
+            "The plan found no effect this experiment could reliably detect: it needs more "
+            "tasks or repetitions (see 'hindsight plan')."
+        )
+    elif not planned_mde:
+        warnings.append(
+            "No minimum detectable effect was planned ('hindsight run' records it once a "
+            "pilot exists; see 'hindsight plan'). An inconclusive result may only mean the "
+            "experiment is too small to see the effect."
+        )
+    else:
+        warnings.append(
+            f"The experiment was planned to detect {planned_mde['mde'] * 100:.0f} pp with "
+            f"{planned_mde['power']:.0%} power; smaller effects are likely to come out "
+            "inconclusive."
         )
     for c in configurations:
         if c["runs_without_cost"]:
@@ -216,6 +229,7 @@ def analyze(store: Store, name: str, resamples: int = DEFAULT_RESAMPLES) -> dict
             "confidence": CONFIDENCE,
             "reference": reference,
             "target_mde": target_mde,
+            "planned_mde": planned_mde,
         },
         "completeness": {"planned": planned, "valid": valid_runs, "infra": infra_pending},
         "image_digests": images,
@@ -298,7 +312,8 @@ def _forest(analysis: dict) -> str:
     comparisons = [c for c in analysis["comparisons"] if c["delta"]["estimate"] is not None]
     if not comparisons:
         return ""
-    mde = analysis["method"]["target_mde"]
+    planned = analysis["method"]["planned_mde"] or {}
+    mde = planned.get("mde") or analysis["method"]["target_mde"]
     bounds = [0.25]
     for c in comparisons:
         d = c["delta"]
@@ -323,9 +338,7 @@ def _forest(analysis: dict) -> str:
                 f'<line x1="{x(sign * mde):.1f}" x2="{x(sign * mde):.1f}" y1="14" '
                 f'y2="{height - 24}" class="mde"/>'
             )
-        parts.append(
-            f'<text x="{x(mde):.1f}" y="10" class="tick" text-anchor="middle">planned MDE</text>'
-        )
+        parts.append(f'<text x="{x(mde):.1f}" y="10" class="tick" text-anchor="middle">MDE</text>')
     parts.append(f'<line x1="{x(0):.1f}" x2="{x(0):.1f}" y1="14" y2="{height - 24}" class="zero"/>')
     for i, c in enumerate(comparisons):
         y = 30 + row * i + row / 2 - 6
@@ -445,7 +458,22 @@ def _funnel(analysis: dict) -> str:
 
 def _method(analysis: dict) -> str:
     m = analysis["method"]
-    mde = _pp(m["target_mde"]).replace("+", "") if m["target_mde"] else "not planned"
+    planned = m["planned_mde"] or {}
+    if planned.get("mde") is not None:
+        mde = (
+            f"{_pp(planned['mde']).replace('+', '')} ({planned['power']:.0%} power, "
+            f"T = {planned['tasks']}, k = {planned['repetitions']}, "
+            + (
+                f"from a pilot of {planned['pilot_runs']} runs)"
+                if planned["source"] == "pilot"
+                else "uniform prior)"
+            )
+        )
+    elif planned:
+        mde = f"not detectable with T = {planned['tasks']}, k = {planned['repetitions']}"
+    else:
+        mde = "not planned"
+    target = _pp(m["target_mde"]).replace("+", "") if m["target_mde"] else "not set"
     rows = [
         ("Tasks analysed (T)", m["tasks"]),
         ("Repetitions planned (k)", m["repetitions"]),
@@ -453,6 +481,7 @@ def _method(analysis: dict) -> str:
         ("Seed", m["seed"]),
         ("Reference", m["reference"] or "–"),
         ("Planned MDE", mde),
+        ("Target MDE", target),
         (
             "Runs",
             f"{analysis['completeness']['valid']} of {analysis['completeness']['planned']} planned",

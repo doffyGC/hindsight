@@ -169,6 +169,10 @@ def test_run_executes_evaluates_and_resumes(repo, tmp_path, monkeypatch) -> None
     assert "done: 2, to do now: 2" in second.output
     third = runner.invoke(app, ["run", "-c", str(cfg), "--no-dry-run"])
     assert "Nothing to do" in third.output
+    with Store.open(tmp_path / "work" / "hindsight.sqlite") as store:
+        planned = store.experiment("pilot").spec["planned_mde"]
+    # the first invocation was the pilot; the second planned the MDE from it
+    assert (planned["source"], planned["pilot_runs"], planned["tasks"]) == ("pilot", 2, 1)
 
 
 def test_fatal_credential_error_stops_and_is_retried_later(repo, tmp_path, monkeypatch) -> None:
