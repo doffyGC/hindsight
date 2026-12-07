@@ -1,7 +1,10 @@
-"""SQLite store for mining results (spec AR-02: tables `tasks` and `mining_log`).
+"""SQLite store (spec AR-02).
 
-Every candidate leaves a trail in `mining_log`: one row per funnel stage it reached, saying
-whether it passed or was discarded, and why. Tasks that survive are kept in `tasks`.
+Mining: every candidate leaves a trail in `mining_log`, one row per funnel stage it reached,
+saying whether it passed or was discarded, and why. Tasks that survive are kept in `tasks`.
+
+Experiments: `experiments` and `configurations` record what was compared (with hashes, so a
+changed configuration is noticed), and `runs` holds one row per agent attempt.
 """
 
 from __future__ import annotations
@@ -10,12 +13,12 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # v2 adds experiments, configurations and runs; v1 databases upgrade
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS mining_log (
@@ -45,7 +48,53 @@ CREATE TABLE IF NOT EXISTS tasks (
     curated_at        TEXT,
     created_at        TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS experiments (
+    name              TEXT PRIMARY KEY,
+    spec              TEXT NOT NULL,      -- JSON: tasks, repetitions, budget, seed, ...
+    hindsight_version TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS configurations (
+    experiment          TEXT NOT NULL,
+    id                  TEXT NOT NULL,
+    hash                TEXT NOT NULL,
+    claude_code_version TEXT NOT NULL,
+    model               TEXT,
+    spec                TEXT NOT NULL,    -- JSON, with the contents of CLAUDE.md, skills, MCP
+    PRIMARY KEY (experiment, id)
+);
+CREATE TABLE IF NOT EXISTS runs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    experiment          TEXT NOT NULL,
+    task_sha            TEXT NOT NULL,
+    configuration_id    TEXT NOT NULL,
+    configuration_hash  TEXT NOT NULL,
+    repetition          INTEGER NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN ('passed', 'failed', 'limit', 'infra')),
+    failure             TEXT,             -- why it did not pass, when it did not
+    f2p_passed          INTEGER,
+    f2p_total           INTEGER,
+    p2p_failed          INTEGER,
+    input_tokens        INTEGER,
+    output_tokens       INTEGER,
+    cache_read_tokens   INTEGER,
+    cache_write_tokens  INTEGER,
+    cost_usd            REAL,             -- Claude Code's estimate (total_cost_usd)
+    duration_ms         INTEGER,          -- agent only
+    num_turns           INTEGER,
+    claude_code_version TEXT,
+    model               TEXT,
+    image_digest        TEXT,
+    transcript          TEXT,
+    diff                TEXT,
+    started_at          TEXT NOT NULL,
+    finished_at         TEXT NOT NULL,
+    UNIQUE (experiment, task_sha, configuration_id, repetition)
+);
 """
+
+RUN_STATUSES = ("passed", "failed", "limit", "infra")
 
 
 class Stage(StrEnum):
@@ -104,7 +153,7 @@ class Store:
         try:
             connection.executescript(_SCHEMA)
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
+            if version in (0, 1):  # v1 -> v2 only adds tables, created above
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise RuntimeError(f"{path} has schema v{version}; expected v{SCHEMA_VERSION}")
@@ -257,3 +306,113 @@ class Store:
 
     def count_tasks(self) -> int:
         return self._db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+    # experiments and runs (RF-15 to RF-19) ---------------------------------------------
+
+    def save_experiment(self, name: str, spec: dict, hindsight_version: str) -> None:
+        now = _now()
+        self._db.execute(
+            """INSERT INTO experiments (name, spec, hindsight_version, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (name) DO UPDATE SET spec = excluded.spec,
+                   hindsight_version = excluded.hindsight_version,
+                   updated_at = excluded.updated_at""",
+            (name, json.dumps(spec, sort_keys=True), hindsight_version, now, now),
+        )
+
+    def configuration_hash(self, experiment: str, configuration_id: str) -> str | None:
+        row = self._db.execute(
+            "SELECT hash FROM configurations WHERE experiment = ? AND id = ?",
+            (experiment, configuration_id),
+        ).fetchone()
+        return row[0] if row else None
+
+    def save_configuration(
+        self,
+        experiment: str,
+        configuration_id: str,
+        config_hash: str,
+        claude_code_version: str,
+        model: str | None,
+        spec: dict,
+    ) -> None:
+        self._db.execute(
+            """INSERT INTO configurations
+                   (experiment, id, hash, claude_code_version, model, spec)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT (experiment, id) DO UPDATE SET hash = excluded.hash,
+                   claude_code_version = excluded.claude_code_version,
+                   model = excluded.model, spec = excluded.spec""",
+            (
+                experiment,
+                configuration_id,
+                config_hash,
+                claude_code_version,
+                model,
+                json.dumps(spec, sort_keys=True),
+            ),
+        )
+
+    def save_run(self, run: RunRecord) -> None:
+        """Record one run; a retried infrastructure failure replaces the earlier row."""
+        if run.status not in RUN_STATUSES:
+            raise ValueError(f"unknown run status: {run.status}")
+        columns = [f.name for f in fields(RunRecord)]
+        placeholders = ", ".join("?" for _ in columns)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in columns)
+        self._db.execute(
+            f"""INSERT INTO runs ({", ".join(columns)}) VALUES ({placeholders})
+                ON CONFLICT (experiment, task_sha, configuration_id, repetition)
+                DO UPDATE SET {updates}""",
+            [getattr(run, c) for c in columns],
+        )
+
+    def runs(self, experiment: str) -> list[RunRecord]:
+        columns = [f.name for f in fields(RunRecord)]
+        rows = self._db.execute(
+            f"SELECT {', '.join(columns)} FROM runs WHERE experiment = ? ORDER BY id",
+            (experiment,),
+        ).fetchall()
+        return [RunRecord(**dict(zip(columns, row, strict=True))) for row in rows]
+
+    def spent(self, experiment: str) -> tuple[float, int]:
+        """Estimated cost and number of runs so far, infrastructure failures included."""
+        cost, count = self._db.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) FROM runs WHERE experiment = ?",
+            (experiment,),
+        ).fetchone()
+        return float(cost), int(count)
+
+
+@dataclass
+class RunRecord:
+    """One row of `runs`: a configuration attempting a task once."""
+
+    experiment: str
+    task_sha: str
+    configuration_id: str
+    configuration_hash: str
+    repetition: int
+    status: str
+    started_at: str
+    finished_at: str
+    failure: str | None = None
+    f2p_passed: int | None = None
+    f2p_total: int | None = None
+    p2p_failed: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cost_usd: float | None = None
+    duration_ms: int | None = None
+    num_turns: int | None = None
+    claude_code_version: str | None = None
+    model: str | None = None
+    image_digest: str | None = None
+    transcript: str | None = None
+    diff: str | None = None
+
+
+def now() -> str:
+    return _now()

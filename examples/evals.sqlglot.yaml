@@ -39,4 +39,33 @@ tasks:
   # llm_command: docker run --rm -i -e CLAUDE_CODE_OAUTH_TOKEN hindsight-base claude -p
 
 auth:
+  # subscription: CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`); runs without --bare.
+  # api_key: ANTHROPIC_API_KEY; runs with --bare, configuration passed through flags.
   mode: subscription          # api_key | subscription
+
+# What `hindsight run` compares. Every configuration runs on every approved task
+# `repetitions` times, in an interleaved order fixed by `seed`.
+experiment:
+  name: claude-md-helps       # results are kept per name; a new name starts over
+  repetitions: 3              # k in pass^k
+  seed: 42
+  reference: baseline         # what the other configurations are compared against
+  tasks: all                  # or a list of commit sha prefixes
+  parallelism: 1              # runs at a time; tests dominate the time (RF-29)
+  budget:                     # required: max_usd and/or max_runs (RNF-01)
+    max_usd: 20               # Claude Code's estimate; with a subscription, mind usage limits
+    max_runs: 200
+    per_run_timeout_min: 20   # a run over the limit is recorded as "limit", not as an error
+
+configurations:
+  - id: baseline
+    claude_code_version: "2.1.321"   # exact version, installed once into a Docker volume
+    model: claude-sonnet-5-5
+  - id: with-claude-md
+    claude_code_version: "2.1.321"
+    model: claude-sonnet-5-5
+    claude_md: configs/CLAUDE.md     # paths are relative to this file
+    # skills: [configs/skills/]      # a skill folder (with SKILL.md) or a folder of them
+    # mcp_config: configs/mcp.json   # passed with --mcp-config --strict-mcp-config
+    # disallowed_tools: [WebFetch, WebSearch]   # default: the fix is one search away
+    # max_turns: 50

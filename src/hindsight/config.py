@@ -1,7 +1,8 @@
-"""Loading and validating evals.yaml (spec, section 8). Only the fields used so far are typed."""
+"""Loading and validating evals.yaml (spec, section 8)."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,47 @@ class EnvironmentConfig:
     test_timeout_s: float = 900
 
 
+AUTH_MODES = ("api_key", "subscription")
+AUTH_ENV = {"api_key": "ANTHROPIC_API_KEY", "subscription": "CLAUDE_CODE_OAUTH_TOKEN"}
+DEFAULT_DISALLOWED_TOOLS = ("WebFetch", "WebSearch")  # the fix is one search away
+
+
+@dataclass(frozen=True)
+class BudgetConfig:
+    """RNF-01 to RNF-03. At least one of `max_usd` and `max_runs` is required to run."""
+
+    max_usd: float | None = None
+    max_runs: int | None = None
+    per_run_timeout_min: float = 20
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    name: str
+    repetitions: int = 1
+    seed: int = 0
+    reference: str | None = None  # configuration the others are compared against
+    tasks: tuple[str, ...] = ()  # commit sha prefixes; empty means every approved task
+    parallelism: int = 1  # runs (agent + evaluation) at the same time (RF-29)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    target_mde: float | None = None
+
+
+@dataclass(frozen=True)
+class AgentConfiguration:
+    """One Claude Code setup under test. Paths are resolved against evals.yaml's folder."""
+
+    id: str
+    claude_code_version: str
+    model: str | None = None
+    claude_md: Path | None = None
+    skills: tuple[Path, ...] = ()
+    mcp_config: Path | None = None
+    disallowed_tools: tuple[str, ...] = DEFAULT_DISALLOWED_TOOLS
+    max_turns: int | None = None
+    extra_args: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class Config:
     project: ProjectConfig
@@ -62,6 +104,9 @@ class Config:
     environment: EnvironmentConfig
     workdir: Path
     raw: dict[str, Any]
+    auth_mode: str = "subscription"
+    experiment: ExperimentConfig | None = None
+    configurations: tuple[AgentConfiguration, ...] = ()
 
     @property
     def store_path(self) -> Path:
@@ -120,7 +165,105 @@ def load_config(path: Path) -> Config:
         ),
         workdir=(path.parent / str(raw.get("workdir", ".hindsight"))).resolve(),
         raw=raw,
+        auth_mode=_auth_mode(raw.get("auth") or {}),
+        experiment=_experiment(raw.get("experiment")),
+        configurations=_configurations(raw.get("configurations"), path.parent),
     )
+
+
+def _auth_mode(auth_raw: dict[str, Any]) -> str:
+    mode = str(auth_raw.get("mode", "subscription"))
+    if mode not in AUTH_MODES:
+        raise ConfigError(f"auth.mode must be one of {list(AUTH_MODES)}")
+    return mode
+
+
+def _optional_number(section: dict[str, Any], key: str, kind: type) -> Any:
+    value = section.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        raise ConfigError(f"{key} must be a positive number")
+    return kind(value)
+
+
+def _experiment(raw: Any) -> ExperimentConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw.get("name"):
+        raise ConfigError("experiment must be a mapping with a name")
+    budget_raw = raw.get("budget") or {}
+    if not isinstance(budget_raw, dict):
+        raise ConfigError("experiment.budget must be a mapping")
+    tasks = raw.get("tasks") or []
+    if tasks == "all":
+        tasks = []
+    if not isinstance(tasks, list):
+        raise ConfigError("experiment.tasks must be 'all' or a list of commit shas")
+    return ExperimentConfig(
+        name=str(raw["name"]),
+        repetitions=_positive_int(raw, "repetitions", 1),
+        seed=int(raw.get("seed", 0)),
+        reference=str(raw["reference"]) if raw.get("reference") else None,
+        tasks=tuple(str(t) for t in tasks),
+        parallelism=_positive_int(raw, "parallelism", 1),
+        budget=BudgetConfig(
+            max_usd=_optional_number(budget_raw, "max_usd", float),
+            max_runs=_optional_number(budget_raw, "max_runs", int),
+            per_run_timeout_min=_optional_number(budget_raw, "per_run_timeout_min", float) or 20,
+        ),
+        target_mde=_optional_number(raw, "target_mde", float),
+    )
+
+
+def _path(base: Path, value: Any, key: str) -> Path | None:
+    if value in (None, "none", ""):
+        return None
+    resolved = (base / str(value)).resolve()
+    if not resolved.exists():
+        raise ConfigError(f"{key}: {resolved} not found")
+    return resolved
+
+
+def _configurations(raw: Any, base: Path) -> tuple[AgentConfiguration, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError("configurations must be a list")
+    configurations = []
+    for index, item in enumerate(raw):
+        where = f"configurations[{index}]"
+        if not isinstance(item, dict) or not item.get("id"):
+            raise ConfigError(f"{where} must be a mapping with an id")
+        version = str(item.get("claude_code_version") or "")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ConfigError(f"{where}.claude_code_version must be an exact version like 2.1.321")
+        disallowed = item.get("disallowed_tools")
+        configurations.append(
+            AgentConfiguration(
+                id=str(item["id"]),
+                claude_code_version=version,
+                model=str(item["model"]) if item.get("model") else None,
+                claude_md=_path(base, item.get("claude_md"), f"{where}.claude_md"),
+                skills=tuple(
+                    p
+                    for s in item.get("skills") or []
+                    if (p := _path(base, s, f"{where}.skills")) is not None
+                ),
+                mcp_config=_path(base, item.get("mcp_config"), f"{where}.mcp_config"),
+                disallowed_tools=(
+                    tuple(str(t) for t in disallowed)
+                    if disallowed is not None
+                    else DEFAULT_DISALLOWED_TOOLS
+                ),
+                max_turns=_optional_number(item, "max_turns", int),
+                extra_args=tuple(str(a) for a in item.get("extra_args") or []),
+            )
+        )
+    ids = [c.id for c in configurations]
+    if len(set(ids)) != len(ids):
+        raise ConfigError("configuration ids must be unique")
+    return tuple(configurations)
 
 
 def _environment_spec(env_raw: dict[str, Any]) -> EnvironmentSpec:

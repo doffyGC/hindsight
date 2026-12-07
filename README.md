@@ -21,7 +21,7 @@ Early development. The V1.0 requirements are defined and a manual end-to-end spi
 | `mine` | History → fail-to-pass tasks | Done: candidates, AI filter, snapshots, images, F2P/P2P |
 | `review` | Human curation of task statements | Done: approve, edit, discard, leakage hints |
 | `plan` | Cost estimate and minimum detectable effect | Planned |
-| `run` | Run configurations in sandboxes | Planned |
+| `run` | Run configurations in sandboxes | Done: interleaved, resumable, budget caps, evaluation |
 | `report` | Statistical HTML report | Planned |
 
 ## Quick start
@@ -61,6 +61,47 @@ hindsight review --config examples/evals.sqlglot.yaml
 `review` shows each task's statement, its fail-to-pass tests and **leakage hints**: names that
 the fix introduces but the tests never use, or code copied from the fix. You approve, edit (in
 `$EDITOR`), discard, or view the reference fix.
+
+## Running an experiment
+
+Declare what to compare in `experiment` and `configurations` (see the example config), then:
+
+```bash
+export CLAUDE_CODE_OAUTH_TOKEN=...   # auth.mode: subscription (or ANTHROPIC_API_KEY for api_key)
+hindsight run -c evals.yaml                            # dry run: plan, progress, estimate
+hindsight run -c evals.yaml --no-dry-run --max-runs 4  # a pilot
+hindsight run -c evals.yaml --no-dry-run               # the rest; run again to resume
+```
+
+Every configuration runs on every approved task `repetitions` times. The order is
+interleaved and seeded: each round visits the tasks in random order, and a task's
+configurations run back to back in random order, so changes in the API over hours hit them
+alike.
+
+Each run is two throwaway containers from the task image:
+
+1. **The agent.** Claude Code, at the pinned version, is installed once into a Docker volume
+   and mounted read-only. It runs as an unprivileged user with the statement on stdin and a
+   time limit. The configuration's CLAUDE.md and skills are placed in the repository but kept
+   out of the diff, and `WebFetch`/`WebSearch` are disabled by default.
+2. **The evaluation.** This container has no network. The agent's diff is applied, the gold
+   tests are copied in, and the run passes only if every fail-to-pass and pass-to-pass test
+   passes.
+
+Every run's diff, transcript, tokens, estimated cost, duration, Claude Code version, model and
+configuration hash are stored in SQLite. Runs are saved one at a time, so an interrupted
+experiment resumes where it stopped.
+
+Failures fall into three groups:
+
+- **Limit:** the run hit the time or turn cap. It counts as a failure of the configuration.
+- **Infrastructure:** Docker failed, the credentials were rejected, or a usage limit was hit.
+  These runs are retried later and never count against a configuration. Credential and quota
+  errors stop the experiment at once.
+- **Budget:** `budget.max_usd` and `budget.max_runs` stop scheduling new runs once reached.
+  If the estimate already exceeds the cap, the run refuses to start.
+
+Changing a configuration after it has run is refused; give the experiment a new name.
 
 ## Development
 

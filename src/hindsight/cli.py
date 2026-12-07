@@ -411,9 +411,19 @@ def plan(config: Path = CONFIG_OPTION) -> None:
 
 
 @app.command()
-def run(config: Path = CONFIG_OPTION) -> None:
-    """Run every configuration on every task k times (RF-15 to RF-19, RF-29, RF-30)."""
-    _not_implemented("run")
+def run(
+    config: Path = CONFIG_OPTION,
+    dry_run: bool = typer.Option(
+        True, help="Only show the plan and the estimate. Use --no-dry-run to run the agent."
+    ),
+    max_runs: int | None = typer.Option(
+        None, min=1, help="Stop after this many runs (e.g. a pilot); run again to continue."
+    ),
+) -> None:
+    """Run every configuration on every approved task k times (RF-15 to RF-19, RF-29)."""
+    from hindsight.run_command import run_experiment
+
+    run_experiment(_load(config), dry_run=dry_run, max_runs=max_runs)
 
 
 @app.command()

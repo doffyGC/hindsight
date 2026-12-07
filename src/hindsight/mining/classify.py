@@ -34,6 +34,9 @@ cd /work
 if [ "$HINDSIGHT_APPLY_REFERENCE" = 1 ] && [ -s /hindsight/reference/reference.patch ]; then
   git apply --binary /hindsight/reference/reference.patch || exit 90
 fi
+if [ -n "${HINDSIGHT_PATCH:-}" ] && [ -s "$HINDSIGHT_PATCH" ]; then
+  git apply --binary "$HINDSIGHT_PATCH" || exit 90
+fi
 cp -a /hindsight/gold/. /work/
 mkdir -p /out
 bash -c "$HINDSIGHT_TEST_COMMAND" > /out/test-output.txt 2>&1 || true
@@ -49,6 +52,10 @@ class Status(StrEnum):
 
 class GoldTestError(RuntimeError):
     """Raised when a test run produced no usable result; the message is the discard reason."""
+
+
+class PatchApplyError(GoldTestError):
+    """The patch under test (reference or agent diff) does not apply to the task's tree."""
 
 
 def parse_junit(xml_text: str) -> dict[str, Status]:
@@ -124,12 +131,32 @@ class GoldTestRunner:
         self._timeout = timeout_s
 
     def run(
-        self, image: str, task_dir: Path, apply_reference: bool, label: str
+        self,
+        image: str,
+        task_dir: Path,
+        apply_reference: bool,
+        label: str,
+        patch: Path | None = None,
+        out_dir: Path | None = None,
     ) -> dict[str, Status]:
-        """Run the gold tests once; save the JUnit file as `task_dir/junit/<label>.xml`."""
+        """Run the gold tests once; save the JUnit file as `<out_dir>/<label>.xml`.
+
+        `patch` (e.g. an agent's diff) is applied before the gold tests are copied in, like
+        the reference patch. `out_dir` defaults to `task_dir/junit`.
+        """
         name = f"hindsight-{label}-{uuid.uuid4().hex[:10]}"
-        out_dir = task_dir / "junit"
-        out_dir.mkdir(exist_ok=True)
+        out_dir = out_dir or task_dir / "junit"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        patch_args = (
+            [
+                "-v",
+                f"{patch.parent.resolve()}:/hindsight/patch:ro",
+                "-e",
+                f"HINDSIGHT_PATCH=/hindsight/patch/{patch.name}",
+            ]
+            if patch is not None
+            else []
+        )
         try:
             result = self._run(
                 [
@@ -147,6 +174,7 @@ class GoldTestRunner:
                     f"HINDSIGHT_APPLY_REFERENCE={1 if apply_reference else 0}",
                     "-e",
                     f"HINDSIGHT_TEST_COMMAND={self._command}",
+                    *patch_args,
                     image,
                     "bash",
                     "-c",
@@ -157,7 +185,8 @@ class GoldTestRunner:
             if result.returncode == TIMEOUT_EXIT:
                 raise GoldTestError(f"test run timed out after {self._timeout:.0f}s")
             if result.returncode == PATCH_FAILED_EXIT:
-                raise GoldTestError("reference patch did not apply")
+                what = "patch" if patch is not None else "reference patch"
+                raise PatchApplyError(f"{what} did not apply")
             if result.returncode == NO_JUNIT_EXIT:
                 self._copy(name, "/out/test-output.txt", out_dir / f"{label}.txt")
                 raise GoldTestError("test command produced no JUnit XML at /out/junit.xml")
